@@ -340,6 +340,15 @@ class Settings(BaseSettings):
     # hyper-connection set; the original weights stay for those other paths.
     qwen4_decode_fusion: bool = True
 
+    # Prototype, off by default. Single-token decode on Qwen3.5/3.6 hybrids
+    # loaded through mlx-lm runs each MoE block's routed and shared experts
+    # as two Metal launches (plus the router) and each GDN layer's prework as
+    # one, with kernels vendored from oMLX (engine/omlx_kernels, Apache-2.0).
+    # Qwen3.6-35B-A3B-4bit decoded 18% faster. The GDN kernel is bit-identical
+    # to mlx-lm. The expert kernels sum the experts in a different order and
+    # renormalize the scores in fp32, so logits differ at bf16 rounding level.
+    moe_decode_kernels: bool = False
+
     # Debugging: when set, every chat request writes one JSON file here with
     # the prompt as the model saw it (after the chat template) and the raw
     # model output before tool-call/thinking parsing. Files hold full request

@@ -3292,6 +3292,32 @@ class ModelManager(SpeculativeLoaderMixin):
                         hf_path,
                     )
 
+        # Prototype: fused Metal kernels for one-token decode on Qwen3.5/3.6
+        # hybrids (routed experts + GDN prework). After the gate/up fusion,
+        # whose stacked projection the expert kernels read. Plans are built
+        # here, on the load thread.
+        if (
+            settings.moe_decode_kernels is True
+            and self._distributed_group is None
+            and not is_vlm
+        ):
+            try:
+                from applerum.engine.gdn_decode_fusion import install_gdn_prework
+                from applerum.engine.moe_decode_fusion import install_routed_decode
+
+                blocks = install_routed_decode(model)
+                gdn_layers = install_gdn_prework(model)
+            except Exception as exc:
+                logger.warning("Decode kernels not installed for %s: %s", hf_path, exc)
+            else:
+                if blocks or gdn_layers:
+                    logger.info(
+                        "Decode kernels on %s: %d MoE blocks, %d GDN layers",
+                        hf_path,
+                        blocks,
+                        gdn_layers,
+                    )
+
         if spec_enabled and flash_config.flash_speculative:
             raise ValueError(
                 "Only one speculative decoder can be active at a time; "

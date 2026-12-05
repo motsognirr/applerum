@@ -5,7 +5,7 @@ description = "Ollama API-compatible server using Apple MLX for inference"
 readme = "README.md"
 requires-python = ">=3.11"
 license = "MIT"
-license-files = ["LICENSE"]
+license-files = ["LICENSE", "applerum/engine/omlx_kernels/LICENSE"]
 classifiers = [
     "Programming Language :: Python :: 3.11",
     "Programming Language :: Python :: 3.12",
