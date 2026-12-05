@@ -291,7 +291,14 @@ def validate_gdn_upstream_sources(gdn_cls: type) -> None:
     """
     checks: list[tuple[str, Any]] = []
     if getattr(gdn_cls, "__module__", "").startswith("mlx_lm"):
-        checks.append(("GatedDeltaNet.__call__", gdn_cls.__call__))
+        # gdn_decode_fusion wraps __call__ for one-token decode and keeps
+        # mlx-lm's function as ``_applerum_original``. The capture patch
+        # replaces the wrapper while it is installed, so the upstream
+        # function is what the vendored copy must match.
+        upstream_call = getattr(
+            gdn_cls.__call__, "_applerum_original", gdn_cls.__call__
+        )
+        checks.append(("GatedDeltaNet.__call__", upstream_call))
     if _gd_mod is not None:
         checks.append(("gated_delta_update", _gd_mod.gated_delta_update))
 
