@@ -135,7 +135,7 @@ One cold request followed by two more turns, one run per engine.
 
 ### What the numbers say
 
-- **Against llama.cpp and Ollama**, applerum decodes 17–19% faster on the dense
+- **Against llama.cpp and Ollama**, applerum decodes 17–20% faster on the dense
   models and 63% faster on the MoE model. At 69k tokens of context it decodes
   almost twice as fast (58 vs 30 tok/s) and prefills a cold prompt in about a
   third less time. Ollama ran the GGUF through its bundled `llama-server`, so
@@ -151,9 +151,9 @@ One cold request followed by two more turns, one run per engine.
   comes from oMLX's fused Metal kernels. applerum has since vendored them
   behind `APPLERUM_MOE_DECODE_KERNELS` (off by default); with it on, the same
   model decoded at 110 tok/s here. That run is not in the tables.
-- **Where applerum is behind everyone**: follow-up turns take 1.4–2× as long as
-  llama.cpp's, and on the dense 27B model about twice as long as
-  `mlx_lm.server`'s.
+- **Where applerum is behind llama.cpp and Ollama**: follow-up turns take
+  1.3–1.6× as long as theirs at 12k tokens and about twice as long at 69k. On
+  the dense 27B model they also take 1.8× as long as `mlx_lm.server`'s.
 
 ### Caveats
 

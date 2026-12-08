@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified from oMLX v0.8.5 for applerum; the changes are listed in __init__.py.
 """Fused MoE router top-k for Qwen3.5/3.6 (and qwen3-next family) decode.
 
 The routing chain after the gate linear — full softmax over the expert

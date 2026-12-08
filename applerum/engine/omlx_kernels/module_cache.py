@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified from oMLX v0.8.5 for applerum; the changes are listed in __init__.py.
 """Per-module caches of static decode decisions.
 
 One-token decode re-asks the same layout questions of every layer on every

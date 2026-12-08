@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified from oMLX v0.8.5 for applerum; the changes are listed in __init__.py.
 """Routed-expert projection for short verify blocks, grouped by expert.
 
 A Lightning MTP verify block routes every row to its own top-k experts, and
