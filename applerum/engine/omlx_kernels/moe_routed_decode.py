@@ -1,4 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
+# Modified from oMLX v0.8.5 for applerum; the changes are listed in __init__.py.
 """Fused routed and shared experts for one-token Qwen3.5-MoE-family decode.
 
 After the fused router, a one-token MoE block runs its routed experts as the
