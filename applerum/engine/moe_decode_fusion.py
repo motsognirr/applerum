@@ -25,6 +25,24 @@ logger = logging.getLogger(__name__)
 
 _FLAG = "_applerum_routed_decode_on"
 _PLAN_SLOT = "_omlx_routed_decode_plan"
+# Kernel instantiations that have run once. A kernel is a separate Metal
+# library per weight format, activation dtype and shape, built on its first
+# dispatch.
+_proven: set = set()
+
+
+def _instantiation(plan, folded: bool, logits) -> tuple:
+    """What selects the Metal libraries one call of *plan* runs."""
+    first = plan.topk_kernel if folded else plan.gate_up_kernel
+    return (
+        id(first),
+        id(plan.down_kernel),
+        plan.dtype,
+        plan.hidden,
+        plan.top_k,
+        plan.gate_up_output,
+        logits.shape[-1],
+    )
 
 
 def _patched_call_factory(orig_call):
@@ -54,11 +72,12 @@ def _patched_call_factory(orig_call):
                 y = _rd.routed_decode_logits(plan, x, logits)
             else:
                 y = _rd.routed_decode(plan, x, inds, scores)
-            if not _rd._PROVEN:
+            key = _instantiation(plan, folded, logits)
+            if key not in _proven:
                 # Surface a kernel build failure while the call can still
-                # fall back, once per process.
+                # fall back, once per instantiation.
                 mx.eval(y)
-                _rd._PROVEN = True
+                _proven.add(key)
         except Exception:
             _rd._DISABLED = True
             logger.warning(

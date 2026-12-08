@@ -50,22 +50,6 @@ enter the combine. Prefill, multi-row calls and every other shape keep the
 original body. If the first launch fails, the patch disables itself and the
 block keeps its composed body.
 
-MTP verify windows (1..16 rows) run the same arithmetic for the whole window
-in the same launches: the router gemv over all rows
-(``qwen35_moe_router.router_gemv``, or the block's quantized gate through
-``row_exact_qmv``), then
-window variants of the launches above in which each threadgroup serves one
-row with the one-token source verbatim (threadgroups of one weight block for
-consecutive rows are adjacent, so shared experts are fetched once through
-the cache). Up to three rows select inside the gate+up launch; from four
-rows on the recomputed selections cost more than the routing launch
-(``softmax_topk_rows``) they save, so it runs on its own. Every row is
-bit-identical to the fused one-token call on that row. This replaces the
-verifier's composed MoE (about fifteen launches, two of them binding the
-whole stacked experts) in every armed verify, row-exact or not, when the
-block folds its shared expert; one-row windows run the one-token launches.
-If the first window launch fails, the verifier keeps its composed MoE.
-
 MLX commits a command buffer once the inputs bound to it exceed its size cap
 (50 MB by default), counting each input array whole. The stacked expert
 weights are hundreds of MB, so every launch that binds them ends a command
@@ -80,7 +64,7 @@ from __future__ import annotations
 
 import logging
 from functools import cache
-from typing import NamedTuple
+from typing import Any, NamedTuple
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -104,17 +88,11 @@ _GATE_UP_ROWS = 2  # gate rows (and as many up rows) per simdgroup
 _GATE_UP_SIMDGROUPS = 2
 _DOWN_ROWS = 4  # down rows per simdgroup unless tuned by window width
 _DISABLED = False
-_PROVEN = False
 # Every gate+up simdgroup recomputes its row's selection, so the folded
 # routing's ALU grows with the rows while the launch it saves does not: from
 # four rows on the gate+up launch runs out of ALU headroom and the separate
 # routing launch is as fast or faster (M5 Ultra, oQ5e shapes).
 _TOPK_FOLD_MAX_ROWS = 3
-# Row-exact verify windows up to the hyper-connection and GDN verify
-# kernels' 16-row ceiling; the kernels index rows from the grid.
-WINDOW_MAX_ROWS = 16
-_WINDOW_DISABLED = False
-_WINDOW_PROVEN = False
 
 
 def _down_rows(rows: int) -> int:
@@ -350,47 +328,6 @@ _DOWN_TAIL = r"""
     }
 """
 
-# Verify-window variants: row ``window_row`` of an M-row window runs the
-# one-token source verbatim on its own input, routing and output (the kernel
-# pointers are rebound in an inner scope). Threadgroup y is
-# ``block * M + window_row``, so the rows of one weight block run back to
-# back and share its fetch through the cache.
-_GATE_UP_WINDOW_HEAD = r"""
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    constexpr int ROWS = NSG * RPS;
-    const int window_row = int(threadgroup_position_in_grid.y) % M;
-    int b = int(threadgroup_position_in_grid.y) / M;
-    float result[2 * RPS];
-    const auto x_row = x + window_row * K;
-    const auto rhs_row = rhs + window_row * TOPK;
-    const auto y_row = y + window_row * (TOPK * NI + NS + 1);
-    {
-    const auto x = x_row;
-    const auto rhs = rhs_row;
-    const auto y = y_row;
-"""
-
-_DOWN_WINDOW_HEAD = r"""
-    const uint3 tid = threadgroup_position_in_grid;
-    const uint simd_gid = simdgroup_index_in_threadgroup;
-    const uint simd_lid = thread_index_in_simdgroup;
-    const int window_row = int(tid.y) % M;
-    const int out_row = int(tid.y) / M * RPS;
-    const int slot = int(simd_gid);
-    threadgroup T part[NPART * RPS];
-    float result[RPS];
-    const auto x_row = x + window_row * (TOPK * K + KS + 1);
-    const auto rhs_row = rhs + window_row * TOPK;
-    const auto scores_row = scores + window_row * TOPK;
-    const auto y_row = y + window_row * N;
-    {
-    const auto x = x_row;
-    const auto rhs = rhs_row;
-    const auto scores = scores_row;
-    const auto y = y_row;
-"""
-
 # Gate+up with the softmax + top-k folded in, for one-token decode (M = 1)
 # and verify windows alike: threadgroup y = block * M + window_row serves row
 # window_row with the blocks above, whose first block also selects that
@@ -506,68 +443,6 @@ def _down_kernel(routed: _Format, shared: _Format | None):
 
 
 @cache
-def _gate_up_window_kernel(routed: _Format, shared: _Format, gate: _Format):
-    """The folded gate+up/SwiGLU launch for every row of a verify window."""
-    header = (
-        _COMMON
-        + _format_header("rt", routed)
-        + _format_header("st", shared)
-        + _format_header("gt", gate)
-    )
-    return mx.fast.metal_kernel(
-        name=(
-            f"omlx_qwen35_moe_gate_up_window_{_name(routed)}"
-            f"_shared_{_name(shared)}_gate_{_name(gate)}"
-        ),
-        input_names=[
-            "x",
-            "w",
-            "scales",
-            "biases",
-            "rhs",
-            "sg_w",
-            "sg_s",
-            "sg_b",
-            "su_w",
-            "su_s",
-            "su_b",
-            "g_w",
-            "g_s",
-            "g_b",
-        ],
-        output_names=["y"],
-        header=header,
-        source=_GATE_UP_WINDOW_HEAD + _GATE_UP_SHARED + _GATE_UP_ROUTED + "    }\n",
-    )
-
-
-@cache
-def _down_window_kernel(routed: _Format, shared: _Format):
-    """The folded down/combine launch for every row of a verify window."""
-    header = _COMMON + _format_header("rd", routed) + _format_header("sd", shared)
-    tail = _DOWN_TAIL.replace(
-        "SHARED_VALUE", "part[TOPK * RPS + int(simd_lid)]"
-    ).replace("GATE_VALUE", "x[TOPK * K + KS]")
-    return mx.fast.metal_kernel(
-        name=f"omlx_qwen35_moe_down_combine_window_{_name(routed)}_shared_{_name(shared)}",
-        input_names=[
-            "x",
-            "w",
-            "scales",
-            "biases",
-            "sd_w",
-            "sd_s",
-            "sd_b",
-            "rhs",
-            "scores",
-        ],
-        output_names=["y"],
-        header=header,
-        source=_DOWN_WINDOW_HEAD + _DOWN_SHARED_ROWS + tail + "    }\n",
-    )
-
-
-@cache
 def _gate_up_topk_kernel(routed: _Format, shared: _Format | None, gate: _Format | None):
     """Gate+up/SwiGLU with the router softmax + top-k folded in, for M rows;
     with ``shared`` (and ``gate``) it also runs the shared expert's gate+up
@@ -642,21 +517,19 @@ class _Plan(NamedTuple):
     dtype: mx.Dtype  # activations, outputs and quantization scales
     top_k: int
     fold: bool  # shared expert and its gate run inside the two launches
-    gate_up_kernel: object
+    gate_up_kernel: Any
     gate_up_operands: tuple
     gate_up_template: list
     gate_up_grid: tuple
     gate_up_output: tuple
-    down_kernel: object
+    down_kernel: Any
     down_operands: tuple
     down_template: list
     down_threadgroup: tuple
     shared_gate_up_operands: tuple = ()  # gate_proj, up_proj, gate (fold)
     shared_down_operands: tuple = ()  # down_proj (fold)
-    router_logits: object = None  # qwen35_moe_router.router_gemv launcher
-    window_gate_up_kernel: object = None  # verify-window launches (fold)
-    window_down_kernel: object = None
-    topk_kernel: object = None  # gate+up with the router top-k folded in
+    router_logits: Any = None  # qwen35_moe_router.router_gemv launcher
+    topk_kernel: Any = None  # gate+up with the router top-k folded in
     topk_blocks: int = 0  # its blocks per row
     topk_width: int = 0  # its gate+up output per row
 
@@ -731,6 +604,11 @@ def _build_plan(block) -> _Plan | None:
         gu_fmt is None
         or d_fmt is None
         or not gu_fmt.fast
+        # The gate+up grid walks whole blocks of an expert's rows and the
+        # down grid whole tiles of output rows; a remainder would index
+        # past the selected experts and the outputs.
+        or inter % (_GATE_UP_ROWS * _GATE_UP_SIMDGROUPS)
+        or hidden % _DOWN_ROWS
         or gate_up["weight"].shape[0] != down["weight"].shape[0]
         or down["scales"].dtype != gate_up["scales"].dtype
     ):
@@ -807,8 +685,6 @@ def _build_plan(block) -> _Plan | None:
         down_threadgroup=(32, top_k + 1, 1),
         shared_gate_up_operands=shared_gate_up,
         shared_down_operands=shared_down,
-        window_gate_up_kernel=_gate_up_window_kernel(gu_fmt, sgu_fmt, g_fmt),
-        window_down_kernel=_down_window_kernel(d_fmt, sd_fmt),
         topk_kernel=_gate_up_topk_kernel(gu_fmt, sgu_fmt, g_fmt),
         topk_blocks=1 + width // rows + top_k * inter // rows,
         topk_width=top_k * inter + width + 1,

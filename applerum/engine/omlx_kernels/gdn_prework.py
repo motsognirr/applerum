@@ -13,6 +13,8 @@ the mlx-lm release applerum pins puts it on mean(x^2)
 
 from __future__ import annotations
 
+from typing import Any
+
 import mlx.core as mx
 
 _KERNELS: dict = {}
@@ -141,7 +143,7 @@ _SOURCE = """
 """
 
 
-def _kernel(eps_on_sum: bool):
+def _kernel(eps_on_sum: bool) -> Any:
     kernel = _KERNELS.get(eps_on_sum)
     if kernel is None:
         eps = "1e-6f / float(DK)" if eps_on_sum else "1e-6f"

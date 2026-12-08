@@ -3301,22 +3301,32 @@ class ModelManager(SpeculativeLoaderMixin):
             and self._distributed_group is None
             and not is_vlm
         ):
+            # Independent installs: one failing leaves the other in place,
+            # and the log says which.
+            blocks = gdn_layers = 0
             try:
-                from applerum.engine.gdn_decode_fusion import install_gdn_prework
                 from applerum.engine.moe_decode_fusion import install_routed_decode
 
                 blocks = install_routed_decode(model)
+            except Exception as exc:
+                logger.warning(
+                    "MoE expert decode kernels not installed for %s: %s", hf_path, exc
+                )
+            try:
+                from applerum.engine.gdn_decode_fusion import install_gdn_prework
+
                 gdn_layers = install_gdn_prework(model)
             except Exception as exc:
-                logger.warning("Decode kernels not installed for %s: %s", hf_path, exc)
-            else:
-                if blocks or gdn_layers:
-                    logger.info(
-                        "Decode kernels on %s: %d MoE blocks, %d GDN layers",
-                        hf_path,
-                        blocks,
-                        gdn_layers,
-                    )
+                logger.warning(
+                    "GDN decode kernel not installed for %s: %s", hf_path, exc
+                )
+            if blocks or gdn_layers:
+                logger.info(
+                    "Decode kernels on %s: %d MoE blocks, %d GDN layers",
+                    hf_path,
+                    blocks,
+                    gdn_layers,
+                )
 
         if spec_enabled and flash_config.flash_speculative:
             raise ValueError(

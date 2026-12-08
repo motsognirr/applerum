@@ -19,9 +19,6 @@ ulp; the routed expert set never differs.
 Only short rows route here (decode and spec-verify widths); prefill keeps
 the composed chain, whose cost amortizes over the chunk.
 
-One-row decode also folds the combine ``(y * scores).sum(-2) +
-sigmoid(shared_gate) * shared`` (five launches) into one bit-identical launch.
-
 ``softmax_topk_row`` runs the precise softmax and the top-k of one row in
 one launch for the fused routed decode: one simdgroup reproduces MLX's
 single-row block softmax (its per-simdgroup partial maxima and sums and
@@ -30,8 +27,6 @@ indices and scores are bit-identical to the two launches. The bf16
 selection packs each probability with its expert index into one integer
 key and keeps each lane's three largest keys at hand, so a selection is one
 simd_max; ``TOPK_HEADER`` exports it for launches that fold the routing in.
-``softmax_topk_rows`` runs that source verbatim for each row of a verify
-window in one launch.
 
 ``router_gemv`` runs the bias-free bf16 or fp16 gate linear of one row with MLX's
 one-row gemv arithmetic (per-lane column order, shuffle-down tree) but one
@@ -46,18 +41,16 @@ once.
 from __future__ import annotations
 
 import logging
+from typing import Any
 
 import mlx.core as mx
 
 logger = logging.getLogger(__name__)
 
-_KERNEL = None
-_ENGAGED_LOGGED = False
+# mx.fast.metal_kernel returns an untyped callable.
+_KERNEL: Any = None
 _MAX_ROWS = 8
-_COMBINE_KERNEL = None
-# Top-k widths whose k-sum order was checked against mlx's reduction.
-_COMBINE_TOP_K = (8, 10)
-_SOFTMAX_TOPK_KERNEL = None
+_SOFTMAX_TOPK_KERNEL: Any = None
 
 # MLX 0.32.2 block softmax (precise: float accumulation, 4 reads per thread)
 # of one row of NE logits. MLX runs it on NE / 4 threads, NE / 128 simdgroups;
@@ -396,7 +389,7 @@ def fused_router_topk(probs, top_k: int):
     return inds, scores
 
 
-_GEMV_KERNEL = None
+_GEMV_KERNEL: Any = None
 _GEMV_SIMDGROUPS = 4
 
 # MLX 0.32.2 gemv for ``x @ W.T`` with W [N, K] row-major (the kernel MLX
@@ -503,20 +496,8 @@ def router_gemv(weight):
     return launch
 
 
-def router_logits_row(x, weight):
-    """``x @ weight.T`` through ``router_gemv`` for one row, or None."""
-    if (
-        x.size != x.shape[-1]
-        or x.shape[-1] != weight.shape[-1]
-        or x.dtype != weight.dtype
-    ):
-        return None
-    launch = router_gemv(weight)
-    return None if launch is None else launch(x)
-
-
 def softmax_topk_eligible(logits, max_rows: int = _MAX_ROWS) -> bool:
-    """Whether ``softmax_topk_rows`` reproduces the routing of ``logits``
+    """Whether ``softmax_topk_row``'s source reproduces the routing of ``logits``
     ([..., NE], 1..``max_rows`` rows), so a launch may run its source:
     bf16 or fp16 rows of MLX's single-row block softmax with whole simdgroups
     (NE % 128 == 0, NE <= 4096)."""
@@ -557,136 +538,6 @@ def softmax_topk_row(logits, top_k: int):
         output_shapes=[(*lead, top_k), (*lead, top_k)],
         output_dtypes=[mx.uint32, logits.dtype],
     )
-
-
-# softmax_topk_row's body, run by threadgroup y on row y of a window: the
-# kernel's pointers are rebound to that row in an inner scope, so each row
-# runs the one-row source verbatim.
-_SOFTMAX_TOPK_ROWS_SOURCE = (
-    """
-    const uint window_row = threadgroup_position_in_grid.y;
-    const auto logits_row = logits + window_row * uint(NE);
-    const auto indices_row = indices + window_row * uint(K);
-    const auto scores_row = scores + window_row * uint(K);
-    {
-    const auto logits = logits_row;
-    const auto indices = indices_row;
-    const auto scores = scores_row;
-"""
-    + _SOFTMAX_TOPK_SOURCE
-    + """
-    }
-"""
-)
-_SOFTMAX_TOPK_ROWS_KERNEL = None
-
-
-def softmax_topk_rows(logits, top_k: int, max_rows: int = _MAX_ROWS):
-    """``softmax_topk_row`` for each of 1..``max_rows`` rows of gate logits
-    ``[..., NE]``, in one launch; None where ``softmax_topk_row`` declines."""
-    global _SOFTMAX_TOPK_ROWS_KERNEL
-    ne = logits.shape[-1]
-    rows = logits.size // ne
-    if rows == 1:
-        return softmax_topk_row(logits, top_k)
-    if not softmax_topk_eligible(logits, max_rows):
-        return None
-    if _SOFTMAX_TOPK_ROWS_KERNEL is None:
-        _SOFTMAX_TOPK_ROWS_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_moe_router_softmax_topk_rows",
-            input_names=["logits"],
-            output_names=["indices", "scores"],
-            header=TOPK_HEADER,
-            source=_SOFTMAX_TOPK_ROWS_SOURCE,
-        )
-    lead = logits.shape[:-1]
-    return _SOFTMAX_TOPK_ROWS_KERNEL(
-        inputs=[logits],
-        template=[("T", logits.dtype), ("NE", ne), ("K", top_k)],
-        grid=(32, rows, 1),
-        threadgroup=(32, 1, 1),
-        output_shapes=[(*lead, top_k), (*lead, top_k)],
-        output_dtypes=[mx.uint32, logits.dtype],
-    )
-
-
-# Matches the composed ops bit for bit: each product, sum step, sigmoid step
-# and the final multiply/add round to T like mlx's kernels. The k-sum follows
-# mlx col_reduce_small for one row: lane l (of 8) folds rows l, l + 8, ...
-# onto +0, then lanes 1..7 are added onto lane 0 in order. mx.sigmoid is
-# 1 / (1 + exp(|x|)) (1 - that for x >= 0) with mlx's non-fast-math exp,
-# evaluated in half for fp16 operands.
-_COMBINE_SOURCE = """
-    const uint h = thread_position_in_grid.x;
-    if (h >= uint(H)) return;
-    const device T* rp = routed + h;
-    T lane[8];
-    for (int l = 0; l < 8; ++l) {
-        lane[l] = T(0.0f);
-    }
-    for (int j = 0; j < K; ++j) {
-        const T p = T(float(rp[j * H]) * float(scores[j]));
-        lane[j % 8] = T(float(p) + float(lane[j % 8]));
-    }
-    T acc = lane[0];
-    for (int l = 1; l < 8; ++l) {
-        acc = T(float(lane[l]) + float(acc));
-    }
-    T s;
-    if constexpr (metal::is_same<T, half>::value) {
-        const T g = gate[0];
-        auto y = 1 / (1 + metal::precise::exp(metal::abs(g)));
-        s = (g < 0) ? y : 1 - y;
-    } else {
-        const float g = float(gate[0]);
-        const T e = T(1.0f + float(T(metal::precise::exp(metal::abs(g)))));
-        const T y = T(metal::precise::divide(1.0f, float(e)));
-        s = g < 0.0f ? y : T(1.0f - float(y));
-    }
-    const T sh = T(float(s) * float(shared[h]));
-    out[h] = T(float(acc) + float(sh));
-"""
-
-
-def fused_moe_combine(routed, scores, shared, gate):
-    """``(routed * scores[..., None]).sum(-2) + mx.sigmoid(gate) * shared`` in one launch.
-
-    One row only: ``routed`` [..., k, H], ``scores`` [..., k], ``shared``
-    [..., H], ``gate`` [..., 1], all bf16 or all fp16, k in _COMBINE_TOP_K.
-    Each row is reduced in mlx's one-row col_reduce_small order. Returns None
-    when the operands are outside that layout.
-    """
-    global _COMBINE_KERNEL
-    if routed.ndim < 2:
-        return None
-    shape = routed.shape
-    lead = shape[:-2]
-    top_k, hidden = shape[-2:]
-    if not (
-        top_k in _COMBINE_TOP_K
-        and lead.count(1) == len(lead)
-        and scores.shape == (*lead, top_k)
-        and shared.shape == (*lead, hidden)
-        and gate.shape == (*lead, 1)
-        and routed.dtype == scores.dtype == shared.dtype == gate.dtype
-        and routed.dtype in (mx.bfloat16, mx.float16)
-    ):
-        return None
-    if _COMBINE_KERNEL is None:
-        _COMBINE_KERNEL = mx.fast.metal_kernel(
-            name="omlx_qwen35_moe_combine_row",
-            input_names=["routed", "scores", "shared", "gate"],
-            output_names=["out"],
-            source=_COMBINE_SOURCE,
-        )
-    return _COMBINE_KERNEL(
-        inputs=[routed, scores, shared, gate],
-        template=[("T", routed.dtype), ("K", top_k), ("H", hidden)],
-        grid=(hidden, 1, 1),
-        threadgroup=(min(256, hidden), 1, 1),
-        output_shapes=[(*lead, hidden)],
-        output_dtypes=[routed.dtype],
-    )[0]
 
 
 def router_eligible(x, num_experts: int, max_rows: int = _MAX_ROWS) -> bool:

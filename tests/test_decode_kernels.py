@@ -18,7 +18,10 @@ import mlx.core as mx
 import mlx.nn as nn
 import pytest
 
-pytestmark = pytest.mark.skipif(not mx.metal.is_available(), reason="Metal kernels")
+# The fixture skips without Metal and makes the GPU the default device: CI
+# runs the suite on the CPU device, where the composed reference would not
+# be the Metal arithmetic the kernels reproduce.
+pytestmark = pytest.mark.usefixtures("metal_default_device")
 
 from mlx_lm.models import qwen3_5, qwen3_next  # noqa: E402
 from mlx_lm.models.cache import ArraysCache  # noqa: E402
@@ -99,10 +102,13 @@ class TestRoutedExpertDecode:
     @pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
     def test_bit_identical_given_the_kernel_routing(self, quantized_router, dtype):
         block = _installed_moe(quantized_router=quantized_router, dtype=dtype)
+        moe_decode_fusion._proven.clear()
         for seed in range(16):
             x = _token(dtype, seed=seed)
             assert mx.array_equal(block(x), _composed_with_kernel_routing(block, x))
-        assert moe_routed_decode._PROVEN and not moe_routed_decode._DISABLED
+        # Proven per instantiation: this dtype's kernels, not just any.
+        assert [key[2] for key in moe_decode_fusion._proven] == [dtype]
+        assert not moe_routed_decode._DISABLED
 
     def test_same_experts_and_close_to_mlx_lm(self):
         block = _installed_moe()
@@ -210,6 +216,7 @@ class TestGdnPrework:
     def test_bit_identical_to_mlx_lm(self, dtype):
         layer = _gdn(dtype)
         assert gdn_decode_fusion.install_gdn_prework(_Model([layer])) == 1
+        gdn_decode_fusion._proven.clear()
         stock_cache = _warm_cache(layer, dtype)
         fused_cache = _copy(stock_cache)
         for seed in range(4):
@@ -221,7 +228,9 @@ class TestGdnPrework:
             assert mx.array_equal(got, want)
             assert mx.array_equal(fused_cache[0], stock_cache[0])
             assert mx.array_equal(fused_cache[1], stock_cache[1])
-        assert gdn_decode_fusion._state == {"disabled": False, "proven": True}
+        # Proven per dtype: each one is its own kernel build.
+        assert gdn_decode_fusion._proven == {dtype}
+        assert gdn_decode_fusion._state == {"disabled": False}
 
     def test_cold_cache_and_multi_token_keep_the_mlx_lm_body(self):
         layer = _gdn()
@@ -252,21 +261,21 @@ class TestGdnPrework:
 
         outer._applerum_original = ours._applerum_original
         cls.__call__ = outer
-        before = dict(gdn_decode_fusion._state)
+        before = set(gdn_decode_fusion._proven)
         try:
             stock_cache = _warm_cache(layer)
             fused_cache = _copy(stock_cache)
             x = mx.random.normal((1, 1, layer.hidden_size)).astype(mx.bfloat16)
-            gdn_decode_fusion._state["proven"] = False
+            gdn_decode_fusion._proven.clear()
             got = layer(x, None, fused_cache)
             mx.eval(got)
             # Still unproven: the kernel did not run under the outer patch.
-            assert gdn_decode_fusion._state["proven"] is False
+            assert not gdn_decode_fusion._proven
             assert calls
             assert mx.array_equal(got, _stock_gdn(layer, x, stock_cache))
         finally:
             cls.__call__ = ours
-            gdn_decode_fusion._state.update(before)
+            gdn_decode_fusion._proven.update(before)
 
 
 class TestSpeculativeRollbackCoexists:

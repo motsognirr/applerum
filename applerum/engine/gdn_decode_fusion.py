@@ -22,7 +22,11 @@ logger = logging.getLogger(__name__)
 
 _FLAG = "_applerum_gdn_prework_on"
 _DTYPES = (mx.bfloat16, mx.float16)
-_state = {"disabled": False, "proven": False}
+_state = {"disabled": False}
+# Activation dtypes whose kernel instantiation has run once. The kernel is
+# templated on the dtype, so each one is a separate Metal library that is
+# built on its first dispatch.
+_proven: set = set()
 
 
 def _eligible(module, inputs, mask, cache) -> bool:
@@ -100,10 +104,10 @@ def _patched_call_factory(orig_call, gated_delta_update, eps_on_sum: bool):
                 self.head_v_dim,
                 eps_on_sum=eps_on_sum,
             )
-            if not _state["proven"]:
+            if inputs.dtype not in _proven:
                 # Surface a kernel build failure before the cache is touched.
                 mx.eval(q, k, v, conv_state)
-                _state["proven"] = True
+                _proven.add(inputs.dtype)
         except Exception:
             _state["disabled"] = True
             logger.warning("fused GDN prework failed; stock fallback", exc_info=True)
@@ -133,7 +137,7 @@ def install_gdn_prework(model: Any) -> int:
         # mlx-lm main moved the l2norm eps onto sum(x^2) (normalize_qk).
         eps_on_sum = hasattr(gated_delta, "normalize_qk")
         cls.__call__ = _patched_call_factory(
-            cls.__call__, q3n.gated_delta_update, eps_on_sum
+            cls.__call__, gated_delta.gated_delta_update, eps_on_sum
         )
         cls._applerum_gdn_prework = True
 
