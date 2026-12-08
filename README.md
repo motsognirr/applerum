@@ -135,10 +135,10 @@ One cold request followed by two more turns, one run per engine.
 
 ### What the numbers say
 
-- **Against llama.cpp and Ollama**, applerum decodes 17–20% faster on the dense
-  models and 63% faster on the MoE model. At 69k tokens of context it decodes
-  almost twice as fast (58 vs 30 tok/s) and prefills a cold prompt in about a
-  third less time. Ollama ran the GGUF through its bundled `llama-server`, so
+- **Against llama.cpp and Ollama**, applerum decodes 17% faster on Qwen3-4B,
+  19–20% faster on Qwen3.8-27B and 63% faster on the MoE model. At 69k tokens
+  of context it decodes almost twice as fast (58 vs 30 tok/s), and that cold
+  prompt prefills in 30–34% less time. Ollama ran the GGUF through its bundled `llama-server`, so
   its numbers track llama.cpp's.
 - **Against `mlx_lm.server`**, raw speed is the same, since both run on MLX. On
   the hybrid Qwen3.6 model `mlx_lm.server` prefilled the whole conversation
