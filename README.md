@@ -78,6 +78,93 @@ ships in the `image` extra: `uv tool install "applerum[image]"`, `pipx install
 "applerum[image]"`, or `uv sync --extra image` from source. See
 [Image Generation](#image-generation).
 
+## Benchmarks
+
+applerum against four other local inference servers on one machine: an Apple M4 Pro
+with 64 GB, macOS 27.2, measured 2026-12-05.
+
+| Engine | Version | Weights |
+|---|---|---|
+| applerum | main at `2fda99a` (mlx 0.32.4, mlx-lm 0.31.3) | MLX 4-bit |
+| [oMLX](https://github.com/jundot/omlx) | 0.8.5, native kernels enabled (mlx 0.32.5) | MLX 4-bit |
+| `mlx_lm.server` | mlx-lm 0.31.3 | MLX 4-bit |
+| llama.cpp `llama-server` | Homebrew build 12977 | GGUF Q4_K_M |
+| Ollama | 0.40.21 | GGUF Q4_K_M (same file as llama.cpp) |
+
+Every engine served the same three models, one engine at a time, with thinking
+disabled and temperature 0. All timings are taken by the client from a
+streaming request, so each engine is measured the same way. Cold requests carry
+a unique marker at the start of the prompt so that no engine can answer them
+from its prompt cache.
+
+### Short prompts, a cold 12.4k-token prompt, and two follow-up turns
+
+Medians of 9 decode runs (400 generated tokens each) and 3 cold prefill runs.
+"Follow-up" is the time to first token of the next two turns of the 12.4k-token
+conversation, which shows whether the engine reuses its cache.
+
+| Model | Engine | Decode tok/s | TTFT, short prompt | Cold prefill | Prefill tok/s | Follow-up turn 2 / 3 |
+|---|---|---|---|---|---|---|
+| Qwen3-4B | **applerum** | 91.8 | 0.15 s | 22.7 s | 548 | 0.28 / 0.28 s |
+| | oMLX | 91.3 | 0.11 s | 22.5 s | 552 | 1.31 / 0.88 s |
+| | mlx_lm.server | 91.9 | 0.16 s | 21.9 s | 568 | 0.30 / 0.30 s |
+| | llama.cpp | 78.7 | 0.09 s | 27.2 s | 458 | 0.21 / 0.18 s |
+| | Ollama | 78.8 | 0.09 s | 26.5 s | 469 | 0.22 / 0.19 s |
+| Qwen3.6-35B-A3B (MoE) | **applerum** | 94.5 | 0.27 s | 14.4 s | 862 | 0.33 / 0.32 s |
+| | oMLX | 109.6 | 0.17 s | 14.1 s | 885 | 0.38 / 0.31 s |
+| | mlx_lm.server | 92.4 | 0.24 s | 15.4 s | 809 | 14.9 / 14.7 s |
+| | llama.cpp | 58.0 | 0.19 s | 20.4 s | 610 | 0.22 / 0.23 s |
+| | Ollama | 58.0 | 0.19 s | 18.0 s | 692 | 0.22 / 0.24 s |
+| Qwen3.8-27B (dense) | **applerum** | 15.5 | 0.88 s | 102.7 s | 121 | 1.01 / 1.01 s |
+| | oMLX | 15.6 | 0.73 s | 94.3 s | 132 | 1.16 / 1.02 s |
+| | mlx_lm.server | 15.5 | 0.72 s | 102.7 s | 121 | 0.56 / 0.56 s |
+| | llama.cpp | 13.0 | 0.78 s | 116.2 s | 107 | 0.64 / 0.63 s |
+| | Ollama | 12.9 | 0.72 s | 116.8 s | 107 | 0.64 / 0.65 s |
+
+### A 69k-token agent conversation on Qwen3.6-35B-A3B
+
+One cold request followed by two more turns, one run per engine.
+
+| Engine | Cold first turn | Follow-up turn 2 | Follow-up turn 3 | Decode at 69k context |
+|---|---|---|---|---|
+| **applerum** | 129.9 s | 0.73 s | 0.74 s | 58 tok/s |
+| oMLX | 128.4 s | 1.10 s | 0.82 s | 60–62 tok/s |
+| mlx_lm.server | 128.6 s | 130.4 s | 130.9 s | 57–58 tok/s |
+| llama.cpp | 197.6 s | 0.35 s | 0.34 s | 30 tok/s |
+| Ollama | 186.1 s | 0.39 s | 0.39 s | 30 tok/s |
+
+### What the numbers say
+
+- **Against llama.cpp and Ollama**, applerum decodes 17–19% faster on the dense
+  models and 63% faster on the MoE model. At 69k tokens of context it decodes
+  almost twice as fast (58 vs 30 tok/s) and prefills a cold prompt in about a
+  third less time. Ollama ran the GGUF through its bundled `llama-server`, so
+  its numbers track llama.cpp's.
+- **Against `mlx_lm.server`**, raw speed is the same, since both run on MLX. On
+  the hybrid Qwen3.6 model `mlx_lm.server` prefilled the whole conversation
+  again on every turn (15 s at 12k tokens, 130 s at 69k); applerum answered the
+  same turns in under a second.
+- **Against oMLX**, applerum is slower in some cells: oMLX decodes the MoE model
+  16% faster at short context (a few percent at 69k), prefills the dense 27B
+  model in 8% less time, and has a lower time to first token on short prompts. applerum
+  has the faster follow-up turns on Qwen3-4B and at 69k. The MoE decode gap
+  comes from oMLX's fused Metal kernels. applerum has since vendored them
+  behind `APPLERUM_MOE_DECODE_KERNELS` (off by default); with it on, the same
+  model decoded at 110 tok/s here. That run is not in the tables.
+- **Where applerum is behind everyone**: follow-up turns take 1.4–2× as long as
+  llama.cpp's, and on the dense 27B model about twice as long as
+  `mlx_lm.server`'s.
+
+### Caveats
+
+- MLX 4-bit and GGUF Q4_K_M are different quantizations of the same model, not
+  bit-identical weights.
+- One machine; absolute rates depend on the chip, and the ratios may too.
+- applerum ran with a plain per-model configuration: no speculative decoding,
+  no KV-cache quantization and no opt-in decode kernels.
+- Memory is not reported. llama.cpp memory-maps its weights, which the process
+  footprint does not count, so the figures were not comparable.
+
 ## CLI
 
 ```bash
@@ -897,3 +984,10 @@ Notes:
 - **Vision** is auto-detected from `config.json` (`vision_config`, `vision_tower`, …) and routed through mlx-vlm. Gemma 4 (VLM + tools + images) and LLaVA are verified end-to-end; other mlx-vlm architectures load through the same path. Qwen 3.5 text towers with `linear_attention` deliberately route through mlx-lm instead (the mlx-vlm path crashes on that hybrid).
 
 Check a model's chat template on HuggingFace to verify feature support.
+
+## License
+
+MIT (see `LICENSE`), except the Metal kernels under
+`applerum/engine/omlx_kernels/`, which are vendored from
+[oMLX](https://github.com/jundot/omlx) under Apache-2.0 (see the `LICENSE` in
+that directory).
