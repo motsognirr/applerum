@@ -21,6 +21,11 @@ logger = logging.getLogger(__name__)
 _BACKPORTS = {
     "flint": "applerum.engine.backports.flint",
     "gigachat4": "applerum.engine.backports.gigachat4",
+    # Not vendored: an alias for a module mlx-lm ships. transformers saves a
+    # text-only Qwen3.5 (Qwen3_5ForCausalLM) with a flat config whose
+    # model_type is "qwen3_5_text". mlx-lm's qwen3_5 reads that config and
+    # the checkpoint's `model.language_model.*` names as they are.
+    "qwen3_5_text": "mlx_lm.models.qwen3_5",
 }
 
 _installed = False
